@@ -1533,9 +1533,9 @@ with col_uni_msg:
 
 st.markdown("---")
 
-aba_celular, aba_mao, aba_etiquetas, aba_ordem, aba_localizar = st.tabs(
+aba_celular, aba_mao, aba_etiquetas, aba_ordem, aba_localizar, aba_zebra = st.tabs(
     ["📱 App Celular", "🔫 Leitor de Mão", "🏷️ Etiquetas de Localização", "🚚 Ordem de Carregamento",
-     "🔎 Localizar"])
+     "🔎 Localizar", "📲 Zebra"])
 
 # =====================================================================================
 # ABA 1: APP CELULAR (sem alterações)
@@ -2340,3 +2340,25 @@ with aba_localizar:
                            "digite o número completo.")
                 if hora_est:
                     st.caption(f"Estoque do Protheus copiado pelo robô em {hora_est}.")                                    
+
+# =====================================================================================
+# ABA 6: ZEBRA (atalho para a tela do Coletor no celular Zebra)
+# =====================================================================================
+with aba_zebra:
+    URL_SITE = "https://conversorinventariov4.streamlit.app/"
+    st.info("📲 **Para usar no celular Zebra.** O botão abaixo abre a tela do **Coletor**: o operador bipa o "
+            "QR do local e as etiquetas, e as leituras vão direto para o sistema, sem arquivo. "
+            "Depois, no notebook, elas são puxadas na aba **Leitor de Mão** → *Puxar leituras do Coletor Zebra*.")
+    if not unidade:
+        st.warning(AVISO_SEM_UNIDADE)
+    else:
+        url_coletor = f"{URL_SITE}?modo=coletor&unidade={unidade}"
+        st.link_button(f"📲 Abrir Coletor Zebra ({unidade} - {UNIDADES[unidade]})", url_coletor,
+                       type="primary", use_container_width=True,
+                       help="Abre a tela do Coletor numa guia nova do Chrome, já com esta unidade.")
+        st.markdown("---")
+        st.markdown("**Endereço direto do Coletor desta unidade:**")
+        st.code(url_coletor, language=None)
+        st.caption("💡 Para o Coletor abrir sozinho num Zebra: no Chrome do aparelho, vá em ⋮ → Configurações → "
+                   "Página inicial, ative e cole este endereço. Depois é só tocar na casinha 🏠 do Chrome. "
+                   "Cada unidade tem o seu endereço (muda só o número no final).")                    
