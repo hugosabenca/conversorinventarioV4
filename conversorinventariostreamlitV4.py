@@ -1185,7 +1185,8 @@ CABECALHO_COLETOR = ["DATA_HORA", "FILIAL", "LOCALIZACAO", "LEITURA", "RESULTADO
 # Visual da tela do Zebra: menos espaço no topo, botões grandes, leituras em letra de máquina
 CSS_COLETOR = """
 <style>
-.block-container {padding-top: 1rem; padding-bottom: 2rem;}
+header[data-testid="stHeader"] {display: none;}
+.block-container {padding-top: 1.5rem; padding-bottom: 2rem;}
 div.stButton > button {min-height: 3.2rem; font-size: 1.1rem;}
 textarea {font-family: monospace !important; font-size: 0.9rem !important;}
 </style>
@@ -1421,7 +1422,7 @@ def tela_coletor(unidade):
         (st.error if msg[0] == "erro" else st.warning)(msg[1])
     st.text_area(
         "Leituras (o cursor tem que estar piscando aqui)", key="caixa_coletor", height=220,
-        placeholder="LOC:N7F30\n05-CFQ000018000003 -01-M0000000230-722\n...",
+        placeholder="Toque aqui e bipe primeiro o QR do local",
         help="Toque aqui antes de apertar o botão amarelo. Cada leitura entra numa linha nova.")
     st.caption("Cada leitura entra numa linha nova. **Nada é salvo até tocar em Enviar.**")
     st.button("📤 Enviar leituras", type="primary", use_container_width=True,
