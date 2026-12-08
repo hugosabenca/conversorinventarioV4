@@ -1176,11 +1176,275 @@ def gerar_roteiro(cab, itens, base, origem_txt, lidos=None):
 
 
 # =====================================================================================
+# COLETOR ZEBRA: leituras feitas no celular Zebra, enviadas direto para a planilha
+# Abre pelo endereço do site com ?modo=coletor (ex: ...streamlit.app/?modo=coletor&unidade=05)
+# =====================================================================================
+ABA_COLETOR = "Leituras_Coletor"
+CABECALHO_COLETOR = ["DATA_HORA", "FILIAL", "LOCALIZACAO", "LEITURA", "RESULTADO", "LOTE", "PESO", "ENVIO"]
+
+# Visual da tela do Zebra: menos espaço no topo, botões grandes, leituras em letra de máquina
+CSS_COLETOR = """
+<style>
+.block-container {padding-top: 1rem; padding-bottom: 2rem;}
+div.stButton > button {min-height: 3.2rem; font-size: 1.1rem;}
+textarea {font-family: monospace !important; font-size: 0.9rem !important;}
+</style>
+"""
+
+
+def processar_leituras_texto(linhas):
+    """
+    Mesma lógica da planilha do Leitor de Mão, mas recebendo a lista de leituras
+    bipadas no Zebra (uma por linha), na ordem em que foram lidas.
+    Devolve as mesmas colunas de processar_planilha_leitor + a coluna "Leitura" (texto original).
+    """
+    registros = []
+    local_atual = None
+    for texto in linhas:
+        r = interpretar_leitura_mao(texto)
+        if r["tipo"] == "local":
+            local_atual = r["local"]
+            continue
+        linha = {"Leitura": texto, "Localização": local_atual or "SEM LOCALIZAÇÃO"}
+        if r["tipo"] == "erro":
+            linha.update({"Filial": "", "Código": "", "Armazém": "", "Lote": "", "Peso": None,
+                          "Observação": r["motivo"], "_status": "erro", "_fornecedor": False})
+        else:
+            forn = r["tipo"] == "fornecedor"
+            linha.update({"Filial": "" if forn else r["Filial"],
+                          "Código": "" if forn else r["Código"],
+                          "Armazém": "" if forn else r["Armazém"],
+                          "Lote": r["Lote"], "Peso": r["Peso"],
+                          "Observação": "" if local_atual else "Lido antes de qualquer QR de localização",
+                          "_status": "ok" if local_atual else "semloc", "_fornecedor": forn})
+        registros.append(linha)
+    return pd.DataFrame(registros, columns=["Filial", "Código", "Armazém", "Lote", "Peso", "Localização",
+                                            "Observação", "_status", "_fornecedor", "Leitura"])
+
+
+def _aba_coletor():
+    """Abre a aba Leituras_Coletor da planilha Sistema Dox. Se ainda não existir, cria com o cabeçalho."""
+    import gspread
+    planilha = _cliente_google().open_by_key(ID_PLANILHA_SISTEMA)
+    try:
+        return planilha.worksheet(ABA_COLETOR)
+    except gspread.exceptions.WorksheetNotFound:
+        aba = planilha.add_worksheet(title=ABA_COLETOR, rows=1000, cols=len(CABECALHO_COLETOR))
+        aba.append_row(CABECALHO_COLETOR, value_input_option="RAW")
+        return aba
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def carregar_leituras_coletor():
+    """Lê a aba Leituras_Coletor inteira (1 chamada). Fica guardada por 1 minuto."""
+    return _aba_coletor().get_all_values()
+
+
+def gravar_leituras_coletor(df, unidade, envio):
+    """Grava cada etiqueta bipada (os QR de local não) na aba Leituras_Coletor, numa única chamada."""
+    import time
+    from gspread.exceptions import APIError
+    agora = agora_br().strftime("%d/%m/%Y %H:%M:%S")
+    linhas = []
+    for _, r in df.iterrows():
+        if r["_status"] == "erro":
+            resultado = f"ERRO: {r['Observação']}"
+        else:
+            resultado = "FORNECEDOR" if r["_fornecedor"] else "OK"
+        peso = "" if pd.isna(r["Peso"]) else formatar_ton(r["Peso"])
+        linhas.append([agora, unidade, r["Localização"], r["Leitura"], resultado, r["Lote"], peso, envio])
+    aba = _aba_coletor()
+    for tentativa in range(3):
+        try:
+            aba.append_rows(linhas, value_input_option="RAW")
+            carregar_leituras_coletor.clear()   # a contagem do dia já vê o envio novo
+            return len(linhas)
+        except APIError as e:
+            if ("429" in str(e) or "Quota" in str(e)) and tentativa < 2:
+                time.sleep(10)
+                continue
+            raise
+
+
+def _coletor_limpar():
+    """Botão Limpar caixa: apaga as leituras da caixa sem enviar."""
+    st.session_state.caixa_coletor = ""
+    st.session_state.pop("coletor_msg", None)
+
+
+def _coletor_proximo():
+    """Botão Ler próximo local: volta para a caixa vazia."""
+    st.session_state.pop("coletor_resultado", None)
+    st.session_state.pop("coletor_msg", None)
+
+
+def _coletor_enviar(unidade):
+    """
+    Botão Enviar leituras. Confere tudo com as MESMAS regras do Leitor de Mão e:
+      - se estiver tudo certo: grava na aba Leituras_Coletor E na Base de Localização, e limpa a caixa;
+      - se tiver problema (sem QR de local, unidade errada, sem internet): NÃO grava nada
+        e as leituras continuam na caixa.
+    """
+    from html import escape
+    st.session_state.pop("coletor_msg", None)
+    linhas = [l.strip() for l in st.session_state.get("caixa_coletor", "").splitlines() if l.strip()]
+    if not linhas:
+        st.session_state.coletor_msg = ("aviso", "⚠️ A caixa está vazia. Toque nela e bipe o QR do local "
+                                                 "e as etiquetas.")
+        return
+
+    # QR do local: tem que existir. Se só tiver um e foi bipado depois das etiquetas, vale para a caixa toda.
+    tipos = [interpretar_leitura_mao(l)["tipo"] for l in linhas]
+    pos_locais = [i for i, t in enumerate(tipos) if t == "local"]
+    if not pos_locais:
+        st.session_state.coletor_msg = ("erro", "🚫 **Falta o QR do local.** Bipe agora o QR da localização "
+                                                "(pode ser no final da caixa) e toque em Enviar de novo. "
+                                                "Nada foi salvo.")
+        return
+    if tipos[0] != "local":
+        if len(pos_locais) == 1:
+            linhas.insert(0, linhas.pop(pos_locais[0]))
+        else:
+            st.session_state.coletor_msg = ("erro", "🚫 **As primeiras etiquetas ficaram sem local.** Tem mais de "
+                                                    "um QR de local na caixa e as primeiras etiquetas vieram antes "
+                                                    "de todos eles. Toque em Limpar caixa e bipe de novo, começando "
+                                                    "pelo QR do local. Nada foi salvo.")
+            return
+
+    df = processar_leituras_texto(linhas)
+    if df.empty:
+        st.session_state.coletor_msg = ("aviso", "⚠️ Só tem QR de local na caixa. Bipe as etiquetas e toque "
+                                                 "em Enviar.")
+        return
+
+    df, bloquear, n_outra, n_itens, filiais_outra = conferir_filial(df, unidade)
+    if bloquear:
+        st.session_state.coletor_msg = ("erro", f"🚫 **Unidade errada?** {n_outra} de {n_itens} etiquetas são da "
+                                                f"filial {', '.join(filiais_outra)}, mas este coletor está na unidade "
+                                                f"{unidade} - {UNIDADES[unidade]}. Nada foi salvo. Chame o PCP.")
+        return
+    df, _, _, aviso_forn = completar_fornecedor(df, unidade)
+    df = marcar_duplicados(df)
+
+    envio = agora_br().strftime("%Y%m%d-%H%M%S")
+    try:
+        gravar_leituras_coletor(df, unidade, envio)
+    except Exception:
+        st.session_state.coletor_msg = ("erro", "📶 **Não consegui enviar** (sem internet ou o sistema demorou). "
+                                                "Nada foi perdido: as leituras continuam na caixa. Confira o Wi-Fi "
+                                                "e toque em Enviar de novo.")
+        return
+
+    avisos = [aviso_forn] if aviso_forn else []
+    try:
+        gravar_base_localizacao(linhas_para_base(df, f"Coletor Zebra {envio}"))
+    except Exception:
+        avisos.append("As leituras foram salvas, mas a Base de Localização não foi atualizada agora. Avise o PCP.")
+    n_erro = int((df["_status"] == "erro").sum())
+    if n_erro:
+        avisos.append(f"{n_erro} leitura(s) com ERRO não foram para a Base de Localização. Veja abaixo o motivo; "
+                      "se precisar, bipe o QR do local e essa etiqueta de novo.")
+    if int(df["_dup"].sum()):
+        avisos.append("Tem etiqueta bipada mais de uma vez (marcada com LIDA 2x OU MAIS). Não tem problema.")
+
+    itens_html = []
+    for _, r in df.iterrows():
+        peso = "sem peso" if pd.isna(r["Peso"]) else f"{formatar_ton(r['Peso'])} t"
+        fundo = ""
+        if r["_status"] == "erro":
+            txt = (f"<b>ERRO</b> · {escape(str(r['Leitura']))}<br>"
+                   f"<span style='font-size:0.8rem'>{escape(str(r['Observação']))}</span>")
+            fundo = "background:#FFD9D9;"
+        elif r["_fornecedor"]:
+            txt = f"<b>FORNEC.</b> · {escape(str(r['Lote']))} · {peso}"
+            if "não encontrado" in str(r["Observação"]):
+                txt += " · <i>não achado no Protheus</i>"
+        else:
+            txt = f"<b>OK</b> · {escape(str(r['Lote']))} · {peso}"
+        if r["_dup"]:
+            txt += " · <b>LIDA 2x OU MAIS</b>"
+        itens_html.append(f"<div style='padding:6px 8px;border-bottom:1px solid #ddd;{fundo}'>{txt}</div>")
+
+    st.session_state.coletor_resultado = {
+        "locais": " / ".join(dict.fromkeys(df["Localização"])),
+        "n_validas": int((df["_status"] != "erro").sum()),
+        "hora": agora_br().strftime("%H:%M"),
+        "avisos": avisos,
+        "conferencia": "<div style='border:1px solid #ddd;border-radius:6px;font-size:0.9rem'>"
+                       + "".join(itens_html) + "</div>",
+    }
+    st.session_state.caixa_coletor = ""
+
+
+def _coletor_contagem_hoje(unidade):
+    """Mostra quantos locais e etiquetas válidas já foram enviados hoje nesta unidade."""
+    try:
+        valores = carregar_leituras_coletor()
+    except Exception:
+        return
+    hoje = agora_br().strftime("%d/%m/%Y")
+    validas = [l for l in valores[1:] if len(l) >= 5 and l[0].startswith(hoje)
+               and l[1].strip().zfill(2) == unidade and not l[4].startswith("ERRO")]
+    if validas:
+        st.caption(f"📊 Hoje nesta unidade: **{len(set(l[2] for l in validas))} local(is)** · "
+                   f"**{len(validas)} etiqueta(s)** enviada(s).")
+
+
+def tela_coletor(unidade):
+    """Tela do Zebra. Dois momentos: lendo um local (caixa) e depois de enviar (conferência)."""
+    st.markdown(f"### 📲 Coletor Zebra <span style='font-size:0.8rem;background:#E8F5E9;color:#1B5E20;"
+                f"padding:2px 8px;border-radius:6px;vertical-align:middle'>{unidade} - {UNIDADES[unidade]}</span>",
+                unsafe_allow_html=True)
+
+    # --- Momento 2: depois de enviar ---
+    res = st.session_state.get("coletor_resultado")
+    if res:
+        st.success(f"✅ **Enviado: local {res['locais']}**  \n"
+                   f"{res['n_validas']} etiqueta(s) válida(s) salva(s) às {res['hora']}.")
+        for aviso in res["avisos"]:
+            st.warning(f"⚠️ {aviso}")
+        st.markdown("**Conferência**")
+        st.markdown(res["conferencia"], unsafe_allow_html=True)
+        st.caption("OK = etiqueta Dox · FORNEC. = etiqueta do fornecedor (reetiquetar) · "
+                   "ERRO = não aproveitada")
+        st.markdown("")
+        st.button("➡️ Ler próximo local", type="primary", use_container_width=True,
+                  on_click=_coletor_proximo, key="btn_proximo")
+        _coletor_contagem_hoje(unidade)
+        return
+
+    # --- Momento 1: lendo um local ---
+    st.info("**Passo a passo:** 1) toque na caixa · 2) bipe o **QR do local** · "
+            "3) bipe as etiquetas · 4) toque em **Enviar leituras**")
+    msg = st.session_state.get("coletor_msg")
+    if msg:
+        (st.error if msg[0] == "erro" else st.warning)(msg[1])
+    st.text_area(
+        "Leituras (o cursor tem que estar piscando aqui)", key="caixa_coletor", height=220,
+        placeholder="LOC:N7F30\n05-CFQ000018000003 -01-M0000000230-722\n...",
+        help="Toque aqui antes de apertar o botão amarelo. Cada leitura entra numa linha nova.")
+    st.caption("Cada leitura entra numa linha nova. **Nada é salvo até tocar em Enviar.**")
+    st.button("📤 Enviar leituras", type="primary", use_container_width=True,
+              on_click=_coletor_enviar, args=(unidade,), key="btn_enviar")
+    st.button("🧹 Limpar caixa", use_container_width=True, on_click=_coletor_limpar, key="btn_limpar",
+              help="Apaga tudo o que está na caixa, SEM enviar. Use só se bipou errado.")
+    _coletor_contagem_hoje(unidade)
+    with st.expander("ℹ️ Ajuda"):
+        st.markdown(
+            "- **O botão amarelo não faz nada?** Toque na caixa primeiro: o cursor tem que estar piscando nela.\n"
+            "- **Esqueceu o QR do local?** Bipe ele agora, mesmo no final da caixa, e toque em Enviar.\n"
+            "- **Apareceu \"Não consegui enviar\"?** Nada foi perdido. Confira o Wi-Fi e toque em Enviar de novo.\n"
+            "- **OK:** etiqueta Dox lida certinho.\n"
+            "- **FORNEC.:** bobina ainda com etiqueta do fornecedor. Precisa ser reetiquetada.\n"
+            "- **ERRO:** etiqueta fora do padrão ou de outra filial. Não vai para a localização.")
+
+# =====================================================================================
 # INTERFACE DO STREAMLIT (UI)
 # =====================================================================================
 
 st.set_page_config(page_title="Conversor de Inventário Dox", layout="wide")
-st.title("Conversor de Inventário Unificado")
+if st.query_params.get("modo", "") != "coletor":
+    st.title("Conversor de Inventário Unificado")
 
 # ---------------- SELETOR DE UNIDADE (obrigatório nas abas que usam a base) ----------------
 UNIDADES = {
@@ -1192,6 +1456,24 @@ AVISO_SEM_UNIDADE = "⚠️ Escolha a **unidade** no topo da página para usar e
 MSG_ORDEM_OUTRA = ("🚫 Ordem(ns) de outra unidade, **não preenchida(s)**: {lista}. A unidade escolhida no "
                    "topo é **{unidade}**. Se a unidade do topo estiver errada, corrija e clique em "
                    "**Preencher Ordens** de novo.")
+
+# ---------------- MODO COLETOR (celular Zebra) ----------------
+# Endereço do site com ?modo=coletor  (ex: ...streamlit.app/?modo=coletor&unidade=05)
+# Mostra SÓ a tela do Coletor, sem as abas. Sem o ?modo=coletor, o site fica igual a sempre.
+if st.query_params.get("modo", "") == "coletor":
+    st.markdown(CSS_COLETOR, unsafe_allow_html=True)
+    unidade_coletor = st.query_params.get("unidade", "")
+    if unidade_coletor not in UNIDADES:
+        unidade_coletor = st.selectbox(
+            "🏭 Unidade:", options=list(UNIDADES.keys()), index=None,
+            format_func=lambda c: f"{c} - {UNIDADES[c]}", placeholder="— Selecione a unidade —",
+            key="unidade_coletor", help="Filial onde você está fazendo as leituras.")
+    if unidade_coletor:
+        tela_coletor(unidade_coletor)
+    else:
+        st.warning("⚠️ Escolha a unidade para começar.")
+    st.stop()
+
 
 def trocar_unidade():
     # Ao trocar de unidade, apaga os resultados que estavam na tela (eram da unidade anterior)
