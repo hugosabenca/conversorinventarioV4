@@ -199,7 +199,7 @@ def processar_arquivo_generico(caminho_csv):
                     try:
                         partes = dados_lidos.split('-')
                         lote_b = partes[3].strip()
-                        peso_b = float(partes[-1].strip()) / 1000.0
+                        peso_b = peso_em_toneladas(partes[-1])
                     except:
                         lote_b = "erro QR/FormatoVirgula"
             
@@ -209,7 +209,7 @@ def processar_arquivo_generico(caminho_csv):
                      partes = dados_lidos.split('-')
                      if len(partes) >= 4:
                         lote_b = partes[3].strip() 
-                        peso_b = float(partes[-1].strip()) / 1000.0
+                        peso_b = peso_em_toneladas(partes[-1])
                      else:
                         lote_b = dados_lidos
                         peso_b = None
@@ -234,6 +234,21 @@ PREFIXO_LOC = "LOC:"
 COR_DUPLICADO = "FFF6CC"   # amarelo
 COR_SEM_LOC = "FFE8CC"     # laranja
 COR_ERRO = "FFD9D9"        # vermelho
+
+
+def peso_em_toneladas(texto_peso):
+    """
+    Converte o peso escrito na etiqueta para TONELADAS.
+      - Sem ponto (ex: 722, 12500): está em kg  -> divide por 1000 (0,722 t / 12,5 t). Igual era antes.
+      - Com ponto (ex: 6.11):       já está em t -> usa direto (6,11 t).
+        Proteção: se der 100 ou mais, não é tonelada (nenhuma bobina pesa isso) -> trata como kg.
+    Se o texto não for número, dá erro (ValueError) e quem chamou trata, como já fazia antes.
+    """
+    texto_peso = str(texto_peso).strip()
+    valor = float(texto_peso)
+    if "." in texto_peso and valor < 100:
+        return valor
+    return valor / 1000.0
 
 def interpretar_etiqueta_fornecedor(texto):
     """
@@ -273,7 +288,7 @@ def interpretar_etiqueta_fornecedor(texto):
             hifens = texto.split("-")
             lote = hifens[3].strip()
             try:
-                peso = float(hifens[-1].strip()) / 1000.0
+                peso = peso_em_toneladas(hifens[-1])
             except ValueError:
                 peso = None
         elif texto.isdigit() and len(texto) <= 5:
