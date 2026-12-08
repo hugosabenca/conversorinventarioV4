@@ -1267,6 +1267,39 @@ def gravar_leituras_coletor(df, unidade, envio):
             raise
 
 
+def filtrar_leituras_coletor(valores, unidade, data_ini, data_fim):
+    """
+    Pega na aba Leituras_Coletor as leituras da unidade entre as duas datas (inclusive) e devolve:
+      - linhas: no mesmo formato da caixa do Zebra (QR do local + etiquetas), para passar
+        pelas mesmas regras do Leitor de Mão;
+      - resumo: quantidade, locais e horário da primeira e da última leitura (para o aviso azul).
+    """
+    linhas, locais, horas = [], [], []
+    ultimo_local = None
+    for l in valores[1:]:
+        if len(l) < 4 or l[1].strip().zfill(2) != unidade:
+            continue                                   # leitura de outra unidade
+        try:
+            momento = datetime.strptime(l[0].strip(), "%d/%m/%Y %H:%M:%S")
+        except ValueError:
+            continue
+        if not (data_ini <= momento.date() <= data_fim):
+            continue                                   # fora do período escolhido
+        local, leitura = l[2].strip(), l[3].strip()
+        if not leitura:
+            continue
+        if local and local != ultimo_local:
+            linhas.append(PREFIXO_LOC + local)         # recria o "QR do local" antes das etiquetas
+            ultimo_local = local
+        linhas.append(leitura)
+        horas.append(momento)
+        if local not in locais:
+            locais.append(local)
+    resumo = {"n": len(horas), "locais": locais,
+              "inicio": min(horas) if horas else None, "fim": max(horas) if horas else None}
+    return linhas, resumo
+
+
 def _coletor_limpar():
     """Botão Limpar caixa: apaga as leituras da caixa sem enviar."""
     st.session_state.caixa_coletor = ""
@@ -1620,6 +1653,9 @@ with aba_mao:
             "3. Ao chegar em cada local, **leia primeiro o QR da localização** (ex: `LOC:N4F1`) "
             "e depois todas as etiquetas daquele local.\n"
             "4. Ao terminar, salve a planilha e anexe abaixo.\n\n"
+            "📲 **Coletor Zebra:** se as leituras foram feitas no celular Zebra, escolha **Puxar leituras do "
+            "Coletor Zebra**, as datas, e clique em **Converter leituras**. Não precisa anexar nada. A Base de "
+            "Localização já foi atualizada na hora, quando o Zebra enviou.\n\n"
             "Formato esperado da etiqueta: `FILIAL-PRODUTO -ARMAZÉM-LOTE-PESO`\n\n"
             "📦 **Etiqueta de fornecedor** (bobina ainda sem etiqueta Dox): o sistema tenta achar o lote "
             "na etiqueta, usa a unidade do topo como filial e busca código e armazém no Protheus. "
@@ -1635,7 +1671,46 @@ with aba_mao:
     col1_m, col2_m = st.columns([2, 1])
 
     with col1_m:
-        arquivos_mao = st.file_uploader(
+        origem_mao = st.radio(
+            "De onde vêm as leituras?",
+            ["📎 Anexar planilha do leitor (.xlsx)", "📲 Puxar leituras do Coletor Zebra"],
+            horizontal=True, key="origem_mao",
+            help="Planilha: arquivo Excel gerado pelo leitor de mão. Coletor Zebra: leituras enviadas pelo "
+                 "celular Zebra, guardadas na aba Leituras_Coletor da planilha Sistema Dox.")
+        usar_coletor = origem_mao.startswith("📲")
+        linhas_coletor, resumo_coletor = [], {"n": 0}
+        if usar_coletor:
+            c_ini, c_fim = st.columns(2)
+            with c_ini:
+                coletor_ini = st.date_input(
+                    "Leituras de:", value=agora_br().date(), format="DD/MM/YYYY", key="coletor_ini",
+                    help="Primeiro dia das leituras do Zebra que você quer puxar.")
+            with c_fim:
+                coletor_fim = st.date_input(
+                    "Até:", value=agora_br().date(), format="DD/MM/YYYY", key="coletor_fim",
+                    help="Último dia (inclusive). Para um dia só, deixe as duas datas iguais.")
+            if not unidade:
+                st.info("🏭 Escolha a unidade no topo da página para ver as leituras do Zebra.")
+            elif coletor_ini > coletor_fim:
+                st.warning("⚠️ A data **Leituras de** está depois da data **Até**.")
+            else:
+                try:
+                    linhas_coletor, resumo_coletor = filtrar_leituras_coletor(
+                        carregar_leituras_coletor(), unidade, coletor_ini, coletor_fim)
+                except Exception:
+                    st.warning("⚠️ Não consegui ler as leituras do Zebra agora. Tente de novo em instantes.")
+                else:
+                    if resumo_coletor["n"]:
+                        locais_c = resumo_coletor["locais"]
+                        lista_c = ", ".join(locais_c[:8]) + (" ..." if len(locais_c) > 8 else "")
+                        st.info(f"📲 Encontradas **{resumo_coletor['n']} etiqueta(s)** em "
+                                f"**{len(locais_c)} local(is)** ({lista_c}), unidade "
+                                f"**{unidade} - {UNIDADES[unidade]}**, lidas entre "
+                                f"{resumo_coletor['inicio'].strftime('%d/%m %H:%M')} e "
+                                f"{resumo_coletor['fim'].strftime('%d/%m %H:%M')}.")
+                    else:
+                        st.warning("⚠️ Nenhuma leitura do Zebra nesse período para esta unidade.")
+        arquivos_mao = [] if usar_coletor else st.file_uploader(
             "Importar planilhas do leitor (.xlsx)",
             type="xlsx",
             accept_multiple_files=True,
@@ -1649,7 +1724,11 @@ with aba_mao:
                  "da unidade escolhida no topo, todos os armazéns. Mostra o que está no sistema e não "
                  "foi lido (Falta) e o que foi lido e não está no sistema (Sobra).")
         st.caption("Deixe desmarcado quando for só uma releitura de área para atualizar localização.")
-        atualizar_base = st.checkbox(
+        if usar_coletor:
+            st.caption("📍 A **Base de Localização** já foi atualizada na hora, quando o Zebra enviou as "
+                       "leituras. Por isso essa opção não aparece aqui: gravar de novo poderia passar por "
+                       "cima de uma releitura mais nova.")
+        atualizar_base = False if usar_coletor else st.checkbox(
             "📍 Atualizar Base de Localização", value=False, key="atualizar_base",
             help="Grava a localização dos itens lidos na Base de Localização online. É ela que a aba "
                  "Ordem de Carregamento consulta. Itens sem localização e leituras com erro não são gravados.")
@@ -1674,13 +1753,18 @@ with aba_mao:
         )
 
     st.markdown("###")
-    if st.button("Converter Planilhas", type="primary", key="converter_mao", disabled=not unidade):
-        if not arquivos_mao:
+    if st.button("Converter leituras" if usar_coletor else "Converter Planilhas", type="primary",
+                 key="converter_mao", disabled=not unidade):
+        if usar_coletor and not linhas_coletor:
+            st.warning("⚠️ Nenhuma leitura do Zebra para converter nesse período. Confira as datas e a unidade.")
+        elif not usar_coletor and not arquivos_mao:
             st.warning("⚠️ Por favor, carregue pelo menos uma planilha .xlsx.")
         else:
             with st.spinner("Processando..."):
                 try:
                     dfs = []
+                    if usar_coletor:
+                        dfs.append(processar_leituras_texto(linhas_coletor).drop(columns=["Leitura"]))
                     for arq in arquivos_mao:
                         try:
                             df_arq = processar_planilha_leitor(arq)
@@ -1761,6 +1845,7 @@ with aba_mao:
                                                         comparacao).getvalue(),
                             "nome": f"{nome}.xlsx",
                             "qtd_arquivos": len(dfs),
+                            "do_coletor": usar_coletor,
                             "aviso_desc": aviso_desc,
                             "comparacao": comparacao,
                             "aviso_estoque": aviso_estoque,
@@ -1782,7 +1867,10 @@ with aba_mao:
     res = st.session_state.get("resultado_mao")
     if res:
         df_mao = res["df"]
-        st.success(f"✅ Conversão concluída! {res['qtd_arquivos']} arquivo(s) processado(s).")
+        if res.get("do_coletor"):
+            st.success("✅ Conversão concluída! Leituras puxadas do Coletor Zebra.")
+        else:
+            st.success(f"✅ Conversão concluída! {res['qtd_arquivos']} arquivo(s) processado(s).")
         if res.get("msg_bloqueio"):
             st.error(res["msg_bloqueio"])
         if res.get("aviso_filial"):
